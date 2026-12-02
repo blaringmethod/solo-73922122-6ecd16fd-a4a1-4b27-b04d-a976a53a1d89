@@ -4,13 +4,17 @@
 
 * 播出时钟是毫秒轴，从 0 单调前进；一次 ``advance(to_ms)`` 把整段
   ``[旧时刻, 新时刻)`` 作为一段播出时间 traversed，一次可以跨过多条字幕。
-* 推进 / 遮屏 / 恢复 / 更正都是 ``op_event`` 里按 ``seq`` 落库的事件，
+* 推进 / 遮屏 / 恢复 / 更正 / 改速都是 ``op_event`` 里按 ``seq`` 落库的事件，
   重建时严格按 ``seq`` 顺序应用，因此“落库顺序即生效顺序”。
 * 遍历事件时，在“应用当前事件的变更之前”，先把 ``[游标, 本事件时钟戳)``
-  记为一段原始显示段，配置（是否遮屏、各句当前版本）取自此前已落库的事件。
-  更正事件自身所在的边界段使用的仍是**被替换的旧版本**——改词只影响往后。
-* 回单区间 = 被替换版本所处的原始显示段，与该字幕 ``[start_ms, end_ms)``
-  求交、剔除遮屏段、合并相邻区间。没求到交集就是空表。
+  记为一段原始显示段，配置（是否遮屏、各句当前版本、当时排期区间）取自
+  此前已落库的事件。更正事件自身构成旧版本的结束边界——**改词只影响往后**；
+  改速事件自身构成旧排期的结束边界——**改速只重写基准之后的端点**。
+* 排期按改速形成纪元：``cue_create`` 登记区间，``speed_change`` 事件携带
+  变换后的完整排期快照，重放时整表替换。时间线与改速后新开的回单均按
+  “实际播出时的排期”求交；历史回单是 ``correction.response_json`` 快照，原样可查。
+* 回单区间 = 被替换版本所处的原始显示段，与该段当时生效的字幕区间
+  ``[start_ms, end_ms)`` 求交、剔除遮屏段、合并相邻区间。没求到交集就是空表。
 
 长遮屏只体现为遮屏段的起止范围，不需要逐毫秒记录。
 """
@@ -20,6 +24,8 @@ import json
 import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
+
+from . import speed as speed_mod
 
 
 @dataclass
@@ -31,6 +37,8 @@ class RawSegment:
     masked: bool
     #: cue_no -> (version_no, text)，该段生效的各句当前版本
     versions: dict[str, tuple[int, str]] = field(default_factory=dict)
+    #: cue_no -> (start_ms, end_ms)，该段实际播出时生效的排期区间（纪元快照）
+    intervals: dict[str, tuple[int, int]] = field(default_factory=dict)
 
 
 def _load_events(conn: sqlite3.Connection, upto_seq: int | None) -> list[sqlite3.Row]:
@@ -46,6 +54,35 @@ def _load_events(conn: sqlite3.Connection, upto_seq: int | None) -> list[sqlite3
     return list(conn.execute(sql, args).fetchall())
 
 
+def _apply_schedule_event(intervals: dict[str, tuple[int, int]], ev: sqlite3.Row, detail: dict[str, Any]) -> None:
+    """把一条改速事件的排期结果应用到重放中的区间表（就地更新）。
+
+    优先使用事件落库时保存的完整新排期 ``detail.schedule``；
+    若为旧数据缺少该字段，则按 ``ratio/base_ms`` 用同一公式现场重算。
+    """
+    schedule = detail.get("schedule")
+    if isinstance(schedule, list) and schedule:
+        intervals.clear()
+        for item in schedule:
+            intervals[str(item["cue_no"])] = (
+                int(item["start_ms"]),
+                int(item["end_ms"]),
+            )
+        return
+
+    ratio = detail.get("ratio")
+    base = detail.get("base_ms")
+    if ratio is None or base is None:
+        return
+    ratio_dec = speed_mod.parse_ratio(ratio)
+    base_i = int(base)
+    for cue_no, (start, end) in list(intervals.items()):
+        intervals[cue_no] = (
+            speed_mod.map_point(base_i, start, ratio_dec),
+            speed_mod.map_point(base_i, end, ratio_dec),
+        )
+
+
 def walk_segments(
     conn: sqlite3.Connection, upto_seq: int | None = None
 ) -> list[RawSegment]:
@@ -53,6 +90,7 @@ def walk_segments(
     cursor = 0
     masked = False
     versions: dict[str, tuple[int, str]] = {}
+    intervals: dict[str, tuple[int, int]] = {}
     segments: list[RawSegment] = []
 
     for ev in _load_events(conn, upto_seq):
@@ -61,13 +99,28 @@ def walk_segments(
         seg_end = max(t, cursor)
         if seg_end > cursor:
             segments.append(
-                RawSegment(cursor, seg_end, masked, dict(versions))
+                RawSegment(
+                    cursor,
+                    seg_end,
+                    masked,
+                    dict(versions),
+                    dict(intervals),
+                )
             )
 
         detail = json.loads(ev["detail"] or "{}")
         kind = ev["kind"]
         if kind == "cue_create":
-            versions[str(detail["cue_no"])] = (0, str(detail["text"]))
+            cue_no = detail.get("cue_no")
+            # 真实建条事件一定带编号/文本/区间；对残缺事件稳健跳过
+            # （旧版本重放本来也不依赖 cue_create 的 detail）。
+            if cue_no is not None and "start_ms" in detail and "end_ms" in detail:
+                cue_no = str(cue_no)
+                versions[cue_no] = (0, str(detail.get("text", "")))
+                intervals[cue_no] = (
+                    int(detail["start_ms"]),
+                    int(detail["end_ms"]),
+                )
         elif kind == "mask":
             masked = True
         elif kind == "recover":
@@ -77,7 +130,10 @@ def walk_segments(
                 int(detail["new_version_no"]),
                 str(detail["new_text"]),
             )
-        # advance 不改变遮屏/版本；时钟推进已由本事件戳体现在分段边界上。
+        elif kind == "speed_change":
+            # 改速只重写排期端点；编号与文字版本不动。
+            _apply_schedule_event(intervals, ev, detail)
+        # advance 不改变遮屏/版本/排期；时钟推进已由本事件戳体现在分段边界上。
         cursor = seg_end
 
     return segments
@@ -121,8 +177,13 @@ def displayed_intervals_for_version(
         version = seg.versions.get(cue_no)
         if version is None or version[0] != version_no:
             continue
-        lo = max(seg.start_ms, int(cue["start_ms"]))
-        hi = min(seg.end_ms, int(cue["end_ms"]))
+        # 该显示段实际播出时生效的排期（改速纪元感知）；
+        # 极端情况下重放表缺失时回退到当前 cue 表区间。
+        interval = seg.intervals.get(cue_no)
+        if interval is None:
+            interval = (int(cue["start_ms"]), int(cue["end_ms"]))
+        lo = max(seg.start_ms, interval[0])
+        hi = min(seg.end_ms, interval[1])
         if lo < hi:
             collected.append((lo, hi))
 
@@ -174,24 +235,23 @@ def build_timeline_pieces(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             )
             continue
 
-        cues = conn.execute(
-            """
-            SELECT id, cue_no, start_ms, end_ms FROM cue
-             WHERE start_ms < ? AND end_ms > ?
-             ORDER BY start_ms
-            """,
-            (seg.end_ms, seg.start_ms),
-        ).fetchall()
+        # 该段实际播出时生效的排期区间（可能与当前 cue 表不同：改过速）。
+        cues = [
+            (cue_no, int(interval[0]), int(interval[1]))
+            for cue_no, interval in seg.intervals.items()
+            if interval[0] < seg.end_ms and interval[1] > seg.start_ms
+        ]
+        cues.sort(key=lambda item: (item[1], item[2], item[0]))
 
         cursor = seg.start_ms
-        for cue in cues:
-            lo = max(seg.start_ms, int(cue["start_ms"]))
-            hi = min(seg.end_ms, int(cue["end_ms"]))
+        for cue_no, cue_start, cue_end in cues:
+            lo = max(seg.start_ms, cue_start)
+            hi = min(seg.end_ms, cue_end)
             if lo > cursor:
                 raw_pieces.append(
                     {"kind": "gap", "start_ms": cursor, "end_ms": lo}
                 )
-            version = seg.versions.get(str(cue["cue_no"]))
+            version = seg.versions.get(cue_no)
             if version is None:
                 raw_pieces.append({"kind": "gap", "start_ms": lo, "end_ms": hi})
             else:
@@ -200,7 +260,7 @@ def build_timeline_pieces(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                         "kind": "cue",
                         "start_ms": lo,
                         "end_ms": hi,
-                        "cue_no": str(cue["cue_no"]),
+                        "cue_no": str(cue_no),
                         "version_no": int(version[0]),
                         "text": version[1],
                     }

@@ -33,7 +33,11 @@ cat <<EOF
 
 ----------------------------------------------------------------
 想在浏览器里手动演示？打开 ${BASE_URL}/docs ，按 README「/docs 演示步骤」
-依次点击：demo/seed -> clock/advance(2000) -> mask -> clock/advance(12000)
--> recover -> clock/advance(13000) -> corrections(CORR-DEMO-001)。
+依次点击：
+  遮屏跨句：demo/seed -> clock/advance(2000) -> mask -> clock/advance(12000)
+            -> recover -> clock/advance(13000) -> corrections(CORR-DEMO-001)
+  改速跨句：demo/seed -> clock/advance(8000) -> speed-change({"ratio":0.5})
+            -> clock/advance(13000)（看 crossed 已是新排期 S3/S4）
+            -> corrections(CORR-SPEED-001, cue_no="4")，回单 [{11000,13000}]
 ----------------------------------------------------------------
 EOF

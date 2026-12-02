@@ -93,6 +93,20 @@ CREATE TABLE IF NOT EXISTS receipt_interval (
     UNIQUE (correction_no, ordinal)
 );
 
+-- 改速记录：每次成功的改速生成一个排期纪元（schedule epoch）。
+-- seq 对应 op_event 里的 speed_change 事件；changes_json 保存每条字幕
+-- 旧→新端点的完整计划，时间线重放据此按“实际播出时的排期”求交。
+CREATE TABLE IF NOT EXISTS speed_change (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    seq          INTEGER NOT NULL UNIQUE REFERENCES op_event(seq),
+    ratio_text   TEXT NOT NULL,                        -- 精确倍率文本，如 "0.5" / "2"
+    ratio_value  REAL NOT NULL,                        -- 倍率数值（响应使用）
+    base_ms      INTEGER NOT NULL,                     -- 开始计算时的播出时钟（变换锚点）
+    clock_ms     INTEGER NOT NULL,                     -- 落库时时钟（乐观校验通过，应等于 base_ms）
+    changes_json TEXT NOT NULL DEFAULT '[]',           -- 每条字幕 old/new 端点快照
+    created_at   TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_cue_interval       ON cue(start_ms, end_ms);
 CREATE INDEX IF NOT EXISTS idx_version_cue        ON cue_version(cue_id, version_no);
 CREATE INDEX IF NOT EXISTS idx_op_seq             ON op_event(seq);
@@ -142,6 +156,7 @@ def reset_database() -> None:
             for table in (
                 "receipt_interval",
                 "correction",
+                "speed_change",
                 "mask_interval",
                 "op_event",
                 "cue_version",

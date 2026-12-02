@@ -8,8 +8,9 @@
     BASE_URL=http://localhost:8000 python3 scripts/verify_http.py
 
 脚本会调用 /api/demo/seed（先重置），完整走一遍“遮屏跨句 → 恢复后改词 →
-回单区间 → 同号重报 → 改回旧词出新版本 → 从未显示给空表”，任何断言失败
-都会以非零码退出。
+回单区间 → 同号重报 → 改回旧词出新版本 → 从未显示给空表”，随后在同一库上
+继续核对“改速减半 → 改速后跨句（新排期）→ 改速后新开回单 → 改速前原回单
+原样可查 → 时间线跨纪元 → 并发竞争不变量”。任何断言失败都会以非零码退出。
 """
 from __future__ import annotations
 
@@ -325,12 +326,189 @@ def main() -> int:
           == ["CORR-DEMO-001", "CORR-DEMO-002", "CORR-EMPTY-001"],
           str([r.get("correction_no") for r in receipts]))
 
+    # 16. 改速（减半）：此时时钟 14000（S3 右端点 / S4 左端点）。
+    #     以 14000 为基准，基准之后的所有起止时刻按 floor(distance*0.5) 映射，
+    #     字幕编号与文字版本不动；S4/S5 之间的空档同步缩放。
+    step("16. 改速 POST /api/speed-change {ratio:0.5}（基准 14000）")
+    status, _, speed = _request(base, "POST", "/api/speed-change", {"ratio": 0.5})
+    check("改速返回 200", status == 200, f"status={status} body={speed}")
+    check("基准 base_ms=14000 且回显 ratio=0.5/mode=half",
+          speed.get("base_ms") == 14000 and speed.get("ratio") == 0.5
+          and speed.get("mode") == "half", str({k: speed.get(k) for k in
+          ("base_ms", "ratio", "mode", "clock_ms")}))
+    check("改速不移动播出时钟（clock_ms 仍 14000）", speed.get("clock_ms") == 14000)
+    speed_cues = {c["cue_no"]: c for c in speed.get("cues", []) if isinstance(c, dict)}
+    check("S1/S2/S3 不晚于基准的端点保持原值",
+          (speed_cues.get("1", {}).get("start_ms"), speed_cues.get("1", {}).get("end_ms")) == (0, 4000)
+          and (speed_cues.get("2", {}).get("start_ms"), speed_cues.get("2", {}).get("end_ms")) == (4000, 8000)
+          and (speed_cues.get("3", {}).get("start_ms"), speed_cues.get("3", {}).get("end_ms")) == (8000, 14000),
+          str({k: (v.get("start_ms"), v.get("end_ms")) for k, v in speed_cues.items()}))
+    check("S4 [14000,18000) -> [14000,16000)（余下 4000ms 减半为 2000）",
+          (speed_cues.get("4", {}).get("start_ms"), speed_cues.get("4", {}).get("end_ms")) == (14000, 16000))
+    check("S5 [20000,24000) -> [17000,19000)（含 [18000,20000) 空档缩放为 [16000,17000)）",
+          (speed_cues.get("5", {}).get("start_ms"), speed_cues.get("5", {}).get("end_ms")) == (17000, 19000))
+    check("字幕编号与文字版本照留（S3 仍 3 个版本、当前 v2）",
+          speed_cues.get("3", {}).get("current_version_no") == 2
+          and len(speed_cues.get("3", {}).get("versions", [])) == 3)
+    print(f"    改速逐条映射：{json.dumps(speed.get('changes'), ensure_ascii=False)}")
+    status, _, history = _request(base, "GET", "/api/speed-changes")
+    check("GET /api/speed-changes 有 1 条记录且 base=14000",
+          status == 200 and len(history) == 1 and history[0].get("base_ms") == 14000
+          and history[0].get("ratio") == 0.5, str(history))
+
+    # 17. 改速后跨句推进：14000 -> 19000，必须按新排期命中 S4 / S5
+    step("17. 改速后跨句推进 14000 -> 19000（推进响应按新排期）")
+    status, _, adv = _request(base, "POST", "/api/clock/advance", {"to_ms": 19000})
+    check("advance 200", status == 200, str(adv))
+    crossed = adv.get("crossed", [])
+    check("新排期一次跨越 S4、S5（不再是旧轴的 S4/S5 区间）",
+          [c["cue_no"] for c in crossed] == ["4", "5"],
+          str([(c["cue_no"], c["start_ms"], c["end_ms"]) for c in crossed]))
+    c4 = next((c for c in crossed if c["cue_no"] == "4"), None)
+    check("S4 按新区间 [14000,16000) 全段可见、版本 v0",
+          c4 is not None and c4["start_ms"] == 14000 and c4["end_ms"] == 16000
+          and c4["overlap_start_ms"] == 14000 and c4["overlap_end_ms"] == 16000
+          and c4["visible"] is True and c4["version_no"] == 0, str(c4))
+    c5 = next((c for c in crossed if c["cue_no"] == "5"), None)
+    check("S5 按新区间 [17000,19000) 可见，且是改词后的 v1",
+          c5 is not None and c5["start_ms"] == 17000 and c5["end_ms"] == 19000
+          and c5["overlap_start_ms"] == 17000 and c5["overlap_end_ms"] == 19000
+          and c5["visible"] is True and c5["version_no"] == 1
+          and "另有一场" in c5.get("text", ""), str(c5))
+
+    # 18. 改速后新开的回单（S4 v0：新轴上 [14000,16000)）
+    step("18. 改速后开回单 CORR-SPEED-001（S4 被替换 v0）")
+    status, _, receipt_s4 = _request(
+        base,
+        "POST",
+        "/api/corrections",
+        {
+            "correction_no": "CORR-SPEED-001",
+            "cue_no": "4",
+            "new_text": "感谢各位的关注，我们改速后继续。",
+        },
+    )
+    check("S4 更正返回 201", status == 201, f"status={status} body={receipt_s4}")
+    check("S4 回单区间按新排期为 [{14000,16000}]",
+          receipt_s4.get("displayed_intervals") == [{"start_ms": 14000, "end_ms": 16000}]
+          and receipt_s4.get("displayed_total_ms") == 2000
+          and receipt_s4.get("replaced_version_no") == 0,
+          str(receipt_s4.get("displayed_intervals")))
+    print(f"    S4 改速后回单：{json.dumps(receipt_s4, ensure_ascii=False)}")
+
+    # 19. S5 的 v1 是改速前那次 CORR-EMPTY-001 产生的（当时空表）；
+    #     改速后它在新轴 [17000,19000) 实际播出，对它再开回单应得新区间。
+    step("19. 改速后为改速前生成的 S5 v1 开回单 CORR-SPEED-002")
+    status, _, receipt_s5 = _request(
+        base,
+        "POST",
+        "/api/corrections",
+        {
+            "correction_no": "CORR-SPEED-002",
+            "cue_no": "5",
+            "new_text": "明天上午九点的专家访谈改到十点。",
+        },
+    )
+    check("S5 更正返回 201", status == 201, f"status={status} body={receipt_s5}")
+    check("被替换的是 v1（改速前的改词版本）",
+          receipt_s5.get("replaced_version_no") == 1
+          and "另有一场" in receipt_s5.get("replaced_text", ""), str(receipt_s5))
+    check("S5 v1 回单按新排期为 [{17000,19000}]",
+          receipt_s5.get("displayed_intervals") == [{"start_ms": 17000, "end_ms": 19000}]
+          and receipt_s5.get("displayed_total_ms") == 2000,
+          str(receipt_s5.get("displayed_intervals")))
+
+    # 20. 改速前的原回单必须原样可查（快照不被排期重写影响）
+    step("20. 改速前的原回单原样可查")
+    old_receipts = [
+        ("CORR-DEMO-001", [{"start_ms": 12000, "end_ms": 13000}]),
+        ("CORR-DEMO-002", [{"start_ms": 13000, "end_ms": 14000}]),
+        ("CORR-EMPTY-001", []),
+    ]
+    for no, expected in old_receipts:
+        status, _, rec = _request(base, "GET", f"/api/corrections/{no}")
+        check(f"原回单 {no} 区间与改速前一致",
+              status == 200 and rec.get("displayed_intervals") == expected,
+              f"status={status} intervals={rec.get('displayed_intervals') if isinstance(rec, dict) else rec}")
+    status, _, receipts = _request(base, "GET", "/api/corrections")
+    check("共 5 张回单且按落库顺序",
+          [r["correction_no"] for r in receipts] == [
+              "CORR-DEMO-001", "CORR-DEMO-002", "CORR-EMPTY-001",
+              "CORR-SPEED-001", "CORR-SPEED-002",
+          ],
+          str([r.get("correction_no") for r in receipts]))
+
+    # 21. 时间线跨改速纪元：旧轴历史片段与新轴片段同时存在
+    step("21. 时间线按实际播出排期跨纪元核对")
+    status, _, tl = _request(base, "GET", "/api/timeline")
+    pieces = tl.get("pieces", [])
+    check("时间线 200", status == 200)
+    check("旧纪元遮屏段 [2000,12000) 仍在",
+          any(p["kind"] == "masked" and p["start_ms"] == 2000 and p["end_ms"] == 12000
+              for p in pieces), str(pieces))
+    check("旧纪元 S3 v0 [12000,13000) / v1 [13000,14000) 仍在",
+          any(p["kind"] == "cue" and p["cue_no"] == "3" and p["version_no"] == 0
+              and p["start_ms"] == 12000 and p["end_ms"] == 13000 for p in pieces)
+          and any(p["kind"] == "cue" and p["cue_no"] == "3" and p["version_no"] == 1
+                  and p["start_ms"] == 13000 and p["end_ms"] == 14000 for p in pieces))
+    check("新纪元 S4 v0 [14000,16000) 上屏片段",
+          any(p["kind"] == "cue" and p["cue_no"] == "4" and p["version_no"] == 0
+              and p["start_ms"] == 14000 and p["end_ms"] == 16000 for p in pieces),
+          str([(p.get("kind"), p.get("cue_no"), p.get("start_ms"), p.get("end_ms")) for p in pieces]))
+    check("新纪元空档 [16000,17000) 与 S5 v1 [17000,19000)",
+          any(p["kind"] == "gap" and p["start_ms"] == 16000 and p["end_ms"] == 17000 for p in pieces)
+          and any(p["kind"] == "cue" and p["cue_no"] == "5" and p["version_no"] == 1
+                  and p["start_ms"] == 17000 and p["end_ms"] == 19000 for p in pieces))
+
+    # 22. 真实 HTTP 栈并发突发：改速与推进同时打，串行化下只允许 200/409，
+    #     不得出现 5xx；结束后排期仍合法，改速记录数与成功调用数一致。
+    step("22. 并发突发：改速与推进竞争（乐观冲突 + 写串行化）")
+    import threading
+
+    burst_results: list[tuple[str, int]] = []
+    burst_lock = threading.Lock()
+
+    def burst_call(method: str, path: str, body: dict | None) -> None:
+        st, _h, _b = _request(base, method, path, body)
+        with burst_lock:
+            burst_results.append((path, st))
+
+    threads: list[threading.Thread] = []
+    for i in range(4):
+        threads.append(threading.Thread(
+            target=burst_call, args=("POST", "/api/speed-change", {"ratio": 0.5})))
+    for i in range(4):
+        threads.append(threading.Thread(
+            target=burst_call, args=("POST", "/api/clock/advance", {"to_ms": 20000})))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    bad = [(p, s) for p, s in burst_results if s >= 500]
+    check("并发请求无 5xx", not bad, str(bad))
+    speed_status = [s for p, s in burst_results if p.endswith("/speed-change")]
+    check("并发改速只得到 200 或 409（乐观冲突）",
+          all(s in (200, 409) for s in speed_status), str(speed_status))
+    status, _, cues_after = _request(base, "GET", "/api/cues")
+    intervals = sorted((c["start_ms"], c["end_ms"]) for c in cues_after)
+    valid = all(e > s for s, e in intervals) and all(
+        e1 <= s2 for (s1, e1), (s2, e2) in zip(intervals, intervals[1:])
+    )
+    check("并发结束后排期仍满足 end>start 且互不重叠", valid, str(intervals))
+    status, _, hist_after = _request(base, "GET", "/api/speed-changes")
+    speed_ok_count = sum(1 for s in speed_status if s == 200)
+    check("改速历史条数 = 本段成功改速数 + 此前 1 条",
+          status == 200 and len(hist_after) == 1 + speed_ok_count,
+          f"history={len(hist_after) if isinstance(hist_after, list) else hist_after} ok={speed_ok_count}")
+
     print(f"\n{'='*60}")
     print(f"核对完成：通过 {PASS} 项，失败 {FAIL} 项")
     if FAIL:
         print("存在失败项，请检查上面的 ❌ 输出。")
         return 1
-    print("ALL CHECKS PASSED ✅  遮屏跨句 / 恢复后改词 / 回单 / 幂等 / 版本规则全部符合。")
+    print("ALL CHECKS PASSED ✅  遮屏跨句 / 恢复后改词 / 回单 / 幂等 / 版本规则 / "
+          "改速跨句 / 改速后回单 / 原回单留存 / 并发冲突全部符合。")
     print(f"Swagger 演示文档：{base}/docs")
     return 0
 

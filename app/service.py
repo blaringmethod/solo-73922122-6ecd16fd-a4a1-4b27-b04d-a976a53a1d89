@@ -13,6 +13,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from . import timeline
+from . import speed as speed_mod
 from .db import WRITE_LOCK, connect, init_schema
 from .schemas import CorrectionRequest, CueCreate
 
@@ -475,6 +476,210 @@ def timeline_view() -> dict:
             "masked": bool(state["masked"]),
             "pieces": timeline.build_timeline_pieces(conn),
         }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- 改速
+
+
+def _schedule_signature(conn: sqlite3.Connection) -> list[tuple]:
+    """当前排期指纹：按 id 排序的 ``(cue_id, cue_no, start, end)``。
+
+    只覆盖“排期本身”（字幕集合与区间）。改词只追加 ``cue_version`` 行、
+    推进只改时钟、遮屏只改遮屏状态，都不在指纹内——因此单独改词不会
+    使一个已计算的改速计划失效（题目明确要求）。
+    """
+    rows = conn.execute(
+        "SELECT id, cue_no, start_ms, end_ms FROM cue ORDER BY id"
+    ).fetchall()
+    return [
+        (int(r["id"]), str(r["cue_no"]), int(r["start_ms"]), int(r["end_ms"]))
+        for r in rows
+    ]
+
+
+def prepare_speed_change(ratio: float | str) -> dict:
+    """改速第一阶段：以当前播出时钟为基准快照排期并纯计算新时刻。
+
+    本阶段**不持有写锁、不写库**，因此在它与 :func:`apply_speed_change`
+    之间，其他请求仍可推进时钟 / 建字幕 / 改词并抢先落库。返回的 ``plan``
+    携带基准、排期指纹与变换结果，交给第二阶段做乐观校验后落库。
+    """
+    ratio_dec = speed_mod.parse_ratio(ratio)
+    conn = connect()
+    try:
+        # 一个只读事务拿到同一快照：基准时钟与排期指纹对应同一时刻。
+        conn.execute("BEGIN")
+        state = _state(conn)
+        base_ms = int(state["clock_ms"])
+        rows = conn.execute(
+            "SELECT id, cue_no, start_ms, end_ms FROM cue ORDER BY id"
+        ).fetchall()
+        cues = [
+            {
+                "cue_id": int(r["id"]),
+                "cue_no": str(r["cue_no"]),
+                "start_ms": int(r["start_ms"]),
+                "end_ms": int(r["end_ms"]),
+            }
+            for r in rows
+        ]
+        signature = [
+            (c["cue_id"], c["cue_no"], c["start_ms"], c["end_ms"]) for c in cues
+        ]
+    finally:
+        conn.close()  # 只读事务随连接关闭回滚
+
+    try:
+        plan = speed_mod.build_speed_plan(base_ms, ratio_dec, cues)
+    except speed_mod.SpeedCollapseError as exc:
+        # 零长退回：计算阶段即可判定，未触碰任何数据。
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    plan["signature"] = signature
+    return plan
+
+
+def apply_speed_change(plan: dict) -> dict:
+    """改速第二阶段：写事务内复查时钟与排期指纹，通过后一次性应用。
+
+    * 时钟已推进（``clock_ms != base_ms``）或排期已变（指纹不一致）
+      → 409 拒绝本次改速，本事务不写任何改速数据；期间已落库的
+      推进 / 建条 / 改词操作原样保留。
+    * 校验通过 → 更新全部字幕端点、写 ``speed_change`` 事件与记录、
+      更新 ``runtime_state.updated_seq``，同一事务提交。
+    """
+    base_ms = int(plan["base_ms"])
+    with write_tx() as conn:
+        state = _state(conn)
+        now_clock = int(state["clock_ms"])
+        current_signature = _schedule_signature(conn)
+
+        if now_clock != base_ms:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"改速未生效：开始计算时基准时钟为 {base_ms}ms，"
+                    f"落库前播出时钟已推进到 {now_clock}ms；抢先落库的推进等操作"
+                    "原样保留，请按当前排期重新发起改速。"
+                ),
+            )
+        if current_signature != plan["signature"]:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "改速未生效：计算新时刻期间排期已变化（新增字幕或已有改速落库）；"
+                    "期间已落库的操作照留，请基于当前排期重新发起改速。"
+                ),
+            )
+
+        changes = plan["changes"]
+        for ch in changes:
+            conn.execute(
+                "UPDATE cue SET start_ms = ?, end_ms = ? WHERE id = ?",
+                (ch["new_start_ms"], ch["new_end_ms"], ch["cue_id"]),
+            )
+
+        # 事件 detail 同时保存逐条映射与变换后的完整排期快照，
+        # 时间线重放按 speed_change 事件建立排期纪元。
+        detail = {
+            "ratio": plan["ratio_text"],
+            "ratio_value": plan["ratio"],
+            "mode": plan.get("mode"),
+            "base_ms": base_ms,
+            "changes": [
+                {
+                    "cue_no": ch["cue_no"],
+                    "old_start_ms": ch["old_start_ms"],
+                    "old_end_ms": ch["old_end_ms"],
+                    "start_ms": ch["new_start_ms"],
+                    "end_ms": ch["new_end_ms"],
+                }
+                for ch in changes
+            ],
+            "schedule": plan["schedule"],
+        }
+        seq = conn.execute(
+            "INSERT INTO op_event (kind, clock_ms, detail) "
+            "VALUES ('speed_change', ?, ?)",
+            (base_ms, json.dumps(detail, ensure_ascii=False)),
+        ).lastrowid
+
+        conn.execute(
+            "INSERT INTO speed_change "
+            "(seq, ratio_text, ratio_value, base_ms, clock_ms, changes_json) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                seq,
+                plan["ratio_text"],
+                float(plan["ratio"]),
+                base_ms,
+                base_ms,
+                json.dumps(changes, ensure_ascii=False),
+            ),
+        )
+        conn.execute(
+            "UPDATE runtime_state SET updated_seq = ? WHERE id = 1", (seq,)
+        )
+
+        cues_out = [
+            _cue_out(conn, cue)
+            for cue in conn.execute(
+                "SELECT * FROM cue ORDER BY start_ms, id"
+            ).fetchall()
+        ]
+        changed_count = sum(1 for ch in changes if ch["changed"])
+        return {
+            "changed": True,
+            "applied": True,
+            "ratio": float(plan["ratio"]),
+            "factor": float(plan["ratio"]),
+            "scale": float(plan["ratio"]),
+            "mode": plan.get("mode"),
+            "base_ms": base_ms,
+            "base_clock_ms": base_ms,
+            "clock_ms": base_ms,
+            "seq": int(seq),
+            "schedule_epoch_seq": int(seq),
+            "changed_cue_count": changed_count,
+            "change_count": len(changes),
+            "changes": changes,
+            "cues": cues_out,
+        }
+
+
+def change_speed(ratio: float | str) -> dict:
+    """HTTP 入口使用的完整改速：快照计算 → 乐观落库（两步之间可被插队）。"""
+    plan = prepare_speed_change(ratio)
+    return apply_speed_change(plan)
+
+
+def list_speed_changes() -> list[dict]:
+    """全部改速记录（按落库顺序），含逐条端点映射。"""
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT seq, ratio_text, ratio_value, base_ms, clock_ms, "
+            "changes_json, created_at FROM speed_change ORDER BY seq"
+        ).fetchall()
+        result = []
+        for row in rows:
+            changes = json.loads(row["changes_json"] or "[]")
+            result.append(
+                {
+                    "seq": int(row["seq"]),
+                    "ratio": float(row["ratio_value"]),
+                    "ratio_text": row["ratio_text"],
+                    "base_ms": int(row["base_ms"]),
+                    "clock_ms": int(row["clock_ms"]),
+                    "change_count": len(changes),
+                    "changed_cue_count": sum(1 for c in changes if c.get("changed")),
+                    "changes": changes,
+                    "created_at": row["created_at"],
+                }
+            )
+        return result
     finally:
         conn.close()
 
